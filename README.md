@@ -10,6 +10,13 @@
 <p align="center">A lightweight, 100% local AI chat app for Apple Silicon Macs.<br>
 Connects silently to <a href="https://ollama.com">Ollama</a> with zero terminal windows, zero accounts, and zero cloud calls.</p>
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/alex-window-light.png">
+    <img src="docs/screenshots/alex-window-dark.png" alt="Alex local AI chat window running gemma4:12b">
+  </picture>
+</p>
+
 > ## ⚠️ Disclaimer
 >
 > This app is:
