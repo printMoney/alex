@@ -114,7 +114,8 @@ public actor OllamaClient {
         }
     }
 
-    /// Streams token-by-token responses from `POST /api/chat`.
+    /// Streams token-by-token responses from `POST /api/chat` using chunked `Data` NDJSON framing
+    /// (zero per-byte async suspensions and direct `Data` JSON decoding).
     public func streamChat(
         model: String,
         messages: [ChatMessage],
@@ -133,62 +134,26 @@ public actor OllamaClient {
         let payload = OllamaChatRequest(model: model, messages: wireMessages, stream: true)
         let session = self.session
         let encoder = self.encoder
-        let decoder = self.decoder
 
         return AsyncThrowingStream { continuation in
-            let task = Task {
-                do {
-                    var request = URLRequest(url: url)
-                    request.httpMethod = "POST"
-                    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                    request.httpBody = try encoder.encode(payload)
+            do {
+                var request = URLRequest(url: url)
+                request.httpMethod = "POST"
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                request.httpBody = try encoder.encode(payload)
 
-                    let (bytes, response) = try await session.bytes(for: request)
-                    guard let http = response as? HTTPURLResponse else {
-                        throw OllamaClientError.invalidResponse
-                    }
+                let delegate = NDJSONStreamDelegate(continuation: continuation)
+                let task = session.dataTask(with: request)
+                task.delegate = delegate
 
-                    if !(200...299).contains(http.statusCode) {
-                        var errorBody = ""
-                        for try await line in bytes.lines {
-                            errorBody += line
-                        }
-                        let parsed = Self.extractErrorMessage(from: errorBody)
-                        throw OllamaClientError.httpError(statusCode: http.statusCode, message: parsed)
-                    }
-
-                    for try await line in bytes.lines {
-                        if Task.isCancelled { break }
-                        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty, let lineData = trimmed.data(using: .utf8) else { continue }
-
-                        let chunk = try decoder.decode(OllamaChatStreamChunk.self, from: lineData)
-                        if let errorText = chunk.error, !errorText.isEmpty {
-                            throw OllamaClientError.streamError(errorText)
-                        }
-
-                        let content = chunk.message?.content ?? ""
-                        let thinking = chunk.message?.thinking ?? ""
-                        let done = chunk.done ?? false
-
-                        if !content.isEmpty || !thinking.isEmpty || done {
-                            continuation.yield(StreamDelta(content: content, thinking: thinking, done: done))
-                        }
-                        if done {
-                            break
-                        }
-                    }
-
-                    continuation.finish()
-                } catch is CancellationError {
-                    continuation.finish()
-                } catch {
-                    continuation.finish(throwing: error)
+                continuation.onTermination = { _ in
+                    delegate.cancel()
+                    task.cancel()
                 }
-            }
 
-            continuation.onTermination = { _ in
-                task.cancel()
+                task.resume()
+            } catch {
+                continuation.finish(throwing: error)
             }
         }
     }
@@ -206,12 +171,178 @@ public actor OllamaClient {
         }
     }
 
-    private static func extractErrorMessage(from body: String) -> String {
+    fileprivate static func extractErrorMessage(from body: String) -> String {
         if let data = body.data(using: .utf8),
            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let error = json["error"] as? String {
             return error
         }
         return body.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// Receives raw HTTP `Data` chunks from `URLSession`, splits NDJSON lines on `0x0A` (`\n`),
+/// and decodes directly from `Data` without per-byte `AsyncSequence` or `String` round-trips.
+private final class NDJSONStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let continuation: AsyncThrowingStream<StreamDelta, any Error>.Continuation
+    private let decoder = JSONDecoder()
+    private let lock = NSLock()
+
+    private var buffer = Data()
+    private var errorBody = Data()
+    private var statusCode: Int?
+    private var isErrorResponse = false
+    private var isFinished = false
+
+    init(continuation: AsyncThrowingStream<StreamDelta, any Error>.Continuation) {
+        self.continuation = continuation
+    }
+
+    func cancel() {
+        lock.withLock {
+            isFinished = true
+            buffer.removeAll(keepingCapacity: false)
+            errorBody.removeAll(keepingCapacity: false)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let http = response as? HTTPURLResponse else {
+            finish(with: OllamaClientError.invalidResponse)
+            completionHandler(.cancel)
+            return
+        }
+
+        lock.withLock {
+            statusCode = http.statusCode
+            isErrorResponse = !(200...299).contains(http.statusCode)
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let shouldHandleError = lock.withLock { () -> Bool in
+            if isFinished { return false }
+            if isErrorResponse {
+                errorBody.append(data)
+                return true
+            }
+            buffer.append(data)
+            return false
+        }
+
+        if shouldHandleError { return }
+        drainCompleteLines()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        if let error {
+            let nsError = error as NSError
+            if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+                finish(with: nil)
+            } else {
+                finish(with: error)
+            }
+            return
+        }
+
+        let errorResult: (Bool, Int, String) = lock.withLock {
+            if isErrorResponse {
+                let text = String(data: errorBody, encoding: .utf8) ?? ""
+                return (true, statusCode ?? 500, OllamaClient.extractErrorMessage(from: text))
+            }
+            return (false, 200, "")
+        }
+
+        if errorResult.0 {
+            finish(with: OllamaClientError.httpError(statusCode: errorResult.1, message: errorResult.2))
+            return
+        }
+
+        // Flush any trailing line without a final newline.
+        drainCompleteLines(flushRemainder: true)
+        finish(with: nil)
+    }
+
+    private func drainCompleteLines(flushRemainder: Bool = false) {
+        while true {
+            let lineData: Data? = lock.withLock {
+                if isFinished { return nil }
+                if let newlineIdx = buffer.firstIndex(of: 0x0A) {
+                    let slice = Data(buffer[buffer.startIndex..<newlineIdx])
+                    let next = buffer.index(after: newlineIdx)
+                    buffer.removeSubrange(buffer.startIndex..<next)
+                    return slice
+                }
+                if flushRemainder && !buffer.isEmpty {
+                    let slice = buffer
+                    buffer.removeAll(keepingCapacity: false)
+                    return slice
+                }
+                return nil
+            }
+
+            guard let rawLine = lineData else { break }
+            let trimmed = trimWhitespaceBytes(rawLine)
+            guard !trimmed.isEmpty else { continue }
+
+            do {
+                let chunk = try decoder.decode(OllamaChatStreamChunk.self, from: trimmed)
+                if let errorText = chunk.error, !errorText.isEmpty {
+                    finish(with: OllamaClientError.streamError(errorText))
+                    return
+                }
+
+                let content = chunk.message?.content ?? ""
+                let thinking = chunk.message?.thinking ?? ""
+                let done = chunk.done ?? false
+
+                if !content.isEmpty || !thinking.isEmpty || done {
+                    continuation.yield(StreamDelta(content: content, thinking: thinking, done: done))
+                }
+                if done {
+                    finish(with: nil)
+                    return
+                }
+            } catch {
+                finish(with: error)
+                return
+            }
+        }
+    }
+
+    private func trimWhitespaceBytes(_ data: Data) -> Data {
+        var start = data.startIndex
+        var end = data.endIndex
+        while start < end, isASCIIWhitespace(data[start]) {
+            start = data.index(after: start)
+        }
+        while end > start, isASCIIWhitespace(data[data.index(before: end)]) {
+            end = data.index(before: end)
+        }
+        return data[start..<end]
+    }
+
+    private func isASCIIWhitespace(_ byte: UInt8) -> Bool {
+        byte == 0x20 || byte == 0x09 || byte == 0x0D || byte == 0x0A
+    }
+
+    private func finish(with error: (any Error)?) {
+        let shouldFinish = lock.withLock { () -> Bool in
+            guard !isFinished else { return false }
+            isFinished = true
+            return true
+        }
+        guard shouldFinish else { return }
+        if let error {
+            continuation.finish(throwing: error)
+        } else {
+            continuation.finish()
+        }
     }
 }

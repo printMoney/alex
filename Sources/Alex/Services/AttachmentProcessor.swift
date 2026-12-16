@@ -257,3 +257,66 @@ public enum AttachmentProcessor {
         return context.makeImage() ?? cgImage
     }
 }
+
+/// Thread-safe thumbnail cache so image attachments never base64-decode inside SwiftUI `body`.
+public final class AttachmentThumbnailCache: @unchecked Sendable {
+    public static let shared = AttachmentThumbnailCache()
+
+    private let cache: NSCache<NSUUID, NSImage> = {
+        let c = NSCache<NSUUID, NSImage>()
+        c.countLimit = 100
+        return c
+    }()
+
+    public func thumbnail(for attachment: ChatAttachment, maxDimension: CGFloat = 96) -> NSImage? {
+        guard attachment.kind == .image, let base64 = attachment.imageBase64 else { return nil }
+        let key = attachment.id as NSUUID
+        if let cached = cache.object(forKey: key) {
+            return cached
+        }
+
+        guard let data = Data(base64Encoded: base64),
+              let fullImage = NSImage(data: data) else {
+            return nil
+        }
+
+        let thumb: NSImage
+        if let cgImage = fullImage.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            let width = CGFloat(cgImage.width)
+            let height = CGFloat(cgImage.height)
+            let longest = max(width, height)
+            if longest > maxDimension {
+                let scale = maxDimension / longest
+                let newW = max(1, Int(width * scale))
+                let newH = max(1, Int(height * scale))
+                let colorSpace = CGColorSpaceCreateDeviceRGB()
+                if let ctx = CGContext(
+                    data: nil,
+                    width: newW,
+                    height: newH,
+                    bitsPerComponent: 8,
+                    bytesPerRow: 0,
+                    space: colorSpace,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ) {
+                    ctx.interpolationQuality = .medium
+                    ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: newW, height: newH))
+                    if let scaledCG = ctx.makeImage() {
+                        thumb = NSImage(cgImage: scaledCG, size: NSSize(width: newW, height: newH))
+                    } else {
+                        thumb = fullImage
+                    }
+                } else {
+                    thumb = fullImage
+                }
+            } else {
+                thumb = fullImage
+            }
+        } else {
+            thumb = fullImage
+        }
+
+        cache.setObject(thumb, forKey: key)
+        return thumb
+    }
+}

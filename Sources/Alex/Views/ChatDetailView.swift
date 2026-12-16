@@ -320,6 +320,16 @@ public struct ChatDetailView: View {
             .onAppear {
                 scrollProxy = proxy
             }
+            .background {
+                if let stream = viewModel.activeStream {
+                    StreamScrollObserver(session: stream) {
+                        if shouldAutoFollow && isNearBottom {
+                            // Direct non-animated pin keeps 120 Hz streaming smooth without stacking springs.
+                            proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                        }
+                    }
+                }
+            }
             .onChange(of: viewModel.activeConversation.messages.count) { oldCount, newCount in
                 if newCount > oldCount {
                     // Only scroll on newly appended user message or when already following.
@@ -331,12 +341,6 @@ public struct ChatDetailView: View {
                             proxy.scrollTo("bottom-anchor", anchor: .bottom)
                         }
                     }
-                }
-            }
-            .onChange(of: viewModel.activeStream?.content.count ?? 0) { _, _ in
-                if shouldAutoFollow && isNearBottom {
-                    // Direct non-animated pin keeps 120 Hz streaming smooth without stacking springs.
-                    proxy.scrollTo("bottom-anchor", anchor: .bottom)
                 }
             }
         }
@@ -386,5 +390,20 @@ public struct ChatDetailView: View {
             }
         }
         return accepted
+    }
+}
+
+/// Isolated O(1) scroll-follow observer: observes `session.contentRevision` so `ChatDetailView`
+/// and completed messages never re-evaluate during streaming.
+private struct StreamScrollObserver: View {
+    let session: StreamingSession
+    let onRevision: () -> Void
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onChange(of: session.contentRevision) { _, _ in
+                onRevision()
+            }
     }
 }

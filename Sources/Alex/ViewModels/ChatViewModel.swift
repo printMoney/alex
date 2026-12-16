@@ -16,6 +16,11 @@ public final class StreamingSession: Identifiable {
     public var thinking: String = ""
     public var isSwitchingModel: Bool
     public var switchingModelTarget: String?
+    /// Pre-parsed incremental Markdown segments updated in O(1) per flushed line.
+    public private(set) var renderedSegments: [MarkdownSegment] = []
+    /// O(1) monotonic counter so scroll observers never call String.count (O(N)).
+    public private(set) var contentRevision: Int = 0
+    @ObservationIgnored private var markdownParser = IncrementalMarkdownParser()
 
     public init(
         conversationID: UUID,
@@ -29,6 +34,14 @@ public final class StreamingSession: Identifiable {
         self.modelName = modelName
         self.isSwitchingModel = isSwitchingModel
         self.switchingModelTarget = switchingModelTarget
+    }
+
+    public func appendContent(_ chunk: String) {
+        guard !chunk.isEmpty else { return }
+        content += chunk
+        markdownParser.append(chunk)
+        renderedSegments = markdownParser.snapshot()
+        contentRevision &+= 1
     }
 }
 
@@ -563,12 +576,27 @@ public final class ChatViewModel {
 
     public func addAttachments(from urls: [URL]) {
         statusError = nil
-        for url in urls {
-            do {
-                let attachment = try AttachmentProcessor.loadAttachment(from: url)
-                pendingAttachments.append(attachment)
-            } catch {
-                statusError = error.localizedDescription
+        Task.detached(priority: .userInitiated) {
+            var loaded: [ChatAttachment] = []
+            var firstError: String?
+
+            for url in urls {
+                do {
+                    let attachment = try AttachmentProcessor.loadAttachment(from: url)
+                    loaded.append(attachment)
+                } catch {
+                    if firstError == nil {
+                        firstError = error.localizedDescription
+                    }
+                }
+            }
+
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.pendingAttachments.append(contentsOf: loaded)
+                if let firstError {
+                    self.statusError = firstError
+                }
             }
         }
     }
@@ -730,7 +758,7 @@ public final class ChatViewModel {
                     pendingThinking.removeAll(keepingCapacity: true)
                 }
                 if !pendingContent.isEmpty {
-                    session.content += pendingContent
+                    session.appendContent(pendingContent)
                     pendingContent.removeAll(keepingCapacity: true)
                 }
                 lastFlushTime = ContinuousClock.now
@@ -796,6 +824,9 @@ public final class ChatViewModel {
             || !session.thinking.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
         if hasOutput {
+            if !session.content.isEmpty && !session.renderedSegments.isEmpty {
+                MarkdownSegmentCache.shared.store(segments: session.renderedSegments, for: session.content)
+            }
             let finalMessage = ChatMessage(
                 id: session.messageID,
                 role: .assistant,

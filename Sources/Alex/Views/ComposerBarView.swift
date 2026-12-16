@@ -185,9 +185,7 @@ private struct PendingAttachmentChip: View {
     var body: some View {
         HStack(spacing: 6) {
             if attachment.kind == .image,
-               let base64 = attachment.imageBase64,
-               let data = Data(base64Encoded: base64),
-               let nsImage = NSImage(data: data) {
+               let nsImage = AttachmentThumbnailCache.shared.thumbnail(for: attachment) {
                 Image(nsImage: nsImage)
                     .resizable()
                     .aspectRatio(contentMode: .fill)

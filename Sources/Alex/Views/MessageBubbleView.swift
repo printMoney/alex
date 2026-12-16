@@ -67,7 +67,7 @@ public struct StreamingBubbleView: View {
                         .foregroundStyle(.secondary)
                         .padding(.vertical, 2)
                 } else {
-                    MarkdownContentView(text: session.content, isStreaming: true)
+                    MarkdownSegmentsView(segments: session.renderedSegments)
                         .font(.system(size: 14))
                         .lineSpacing(3.2)
                 }
@@ -326,9 +326,7 @@ private struct MessageAttachmentStrip: View {
             ForEach(attachments) { attachment in
                 HStack(spacing: 6) {
                     if attachment.kind == .image,
-                       let base64 = attachment.imageBase64,
-                       let data = Data(base64Encoded: base64),
-                       let nsImage = NSImage(data: data) {
+                       let nsImage = AttachmentThumbnailCache.shared.thumbnail(for: attachment) {
                         Image(nsImage: nsImage)
                             .resizable()
                             .aspectRatio(contentMode: .fill)

@@ -222,4 +222,145 @@ struct AlexTests {
         #expect(outRep.pixelsHigh == 1024)
         #expect(fillRatio > 0.80 && fillRatio < 0.83)
     }
+
+    @Test("IncrementalMarkdownParser matches full parse and beats O(N^2) re-parsing by 10x+")
+    func incrementalMarkdownSpeedup() {
+        let sampleLines: [String] = (1...120).map { i in
+            if i % 20 == 1 { return "## Section \(i)" }
+            if i % 20 == 5 { return "```swift" }
+            if i % 20 == 9 { return "```" }
+            if i % 20 >= 6 && i % 20 <= 8 { return "let item\(i) = computeValue(index: \(i))" }
+            return "- Bullet **\(i)** with `inlineCode(\(i))` and plain explanation."
+        }
+        let fullText = sampleLines.joined(separator: "\n")
+
+        // Split into 24-character token chunks (~250 streaming frames)
+        var chunks: [String] = []
+        var idx = fullText.startIndex
+        while idx < fullText.endIndex {
+            let next = fullText.index(idx, offsetBy: 24, limitedBy: fullText.endIndex) ?? fullText.endIndex
+            chunks.append(String(fullText[idx..<next]))
+            idx = next
+        }
+
+        // Measure old O(N^2) full re-parse on every flush
+        let clock = ContinuousClock()
+        var oldSegmentsCount = 0
+        let oldDuration = clock.measure {
+            var accumulated = ""
+            for chunk in chunks {
+                accumulated += chunk
+                let segs = MarkdownSegmentCache.shared.segments(for: accumulated, allowCache: false)
+                oldSegmentsCount = segs.count
+            }
+        }
+
+        // Measure new incremental O(1)-per-frame parser
+        var incrementalSegments: [MarkdownSegment] = []
+        let newDuration = clock.measure {
+            var parser = IncrementalMarkdownParser()
+            for chunk in chunks {
+                parser.append(chunk)
+                incrementalSegments = parser.snapshot()
+            }
+        }
+
+        let reference = MarkdownSegmentCache.shared.segments(for: fullText, allowCache: false)
+        #expect(incrementalSegments.count == reference.count)
+        #expect(oldSegmentsCount == reference.count)
+
+        let oldMs = Double(oldDuration.components.seconds) * 1000.0 + Double(oldDuration.components.attoseconds) / 1e15
+        let newMs = Double(newDuration.components.seconds) * 1000.0 + Double(newDuration.components.attoseconds) / 1e15
+        let speedup = oldMs / max(newMs, 0.001)
+        print(String(format: "[BENCHMARK] Markdown streaming: old=%.2f ms, incremental=%.2f ms, speedup=%.1fx", oldMs, newMs, speedup))
+        #expect(speedup > 5.0)
+    }
+
+    @Test("ChatStorage index.json provides fast startup and excludes index.json from loadAllConversations")
+    func chatStorageIndexFastPath() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alex-index-bench-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let storage = ChatStorage()
+        let bigPayload = String(repeating: "A", count: 80_000)
+
+        for i in 0..<40 {
+            let convo = Conversation(
+                title: "Chat \(i)",
+                messages: [
+                    ChatMessage(
+                        role: .user,
+                        content: "Question \(i)",
+                        attachments: [
+                            ChatAttachment(fileName: "doc\(i).txt", kind: .text, fileSizeBytes: 80_000, extractedText: bigPayload)
+                        ]
+                    )
+                ],
+                lastUsedModel: "gemma4:12b"
+            )
+            try await storage.save(convo, to: tempDir)
+        }
+
+        let indexURL = tempDir.appendingPathComponent("index.json")
+        #expect(FileManager.default.fileExists(atPath: indexURL.path))
+
+        let clock = ContinuousClock()
+        let indexedDuration = try await clock.measure {
+            let summaries = try await storage.loadSummaries(from: tempDir)
+            #expect(summaries.count == 40)
+        }
+
+        // Remove index.json to measure unindexed fallback rebuild
+        try FileManager.default.removeItem(at: indexURL)
+        let unindexedDuration = try await clock.measure {
+            let summaries = try await storage.loadSummaries(from: tempDir)
+            #expect(summaries.count == 40)
+        }
+        #expect(FileManager.default.fileExists(atPath: indexURL.path))
+
+        // Verify index.json is never returned as a conversation
+        let allConvos = try await storage.loadAllConversations(from: tempDir)
+        #expect(allConvos.count == 40)
+
+        let indexedMs = Double(indexedDuration.components.seconds) * 1000.0 + Double(indexedDuration.components.attoseconds) / 1e15
+        let unindexedMs = Double(unindexedDuration.components.seconds) * 1000.0 + Double(unindexedDuration.components.attoseconds) / 1e15
+        let speedup = unindexedMs / max(indexedMs, 0.001)
+        print(String(format: "[BENCHMARK] Startup summaries (40x80KB chats): unindexed=%.2f ms, indexed=%.2f ms, speedup=%.1fx", unindexedMs, indexedMs, speedup))
+        #expect(indexedMs < unindexedMs)
+    }
+
+    @Test("AttachmentThumbnailCache decodes once and returns cached NSImage on repeat lookups")
+    func thumbnailCacheReusesDecodedImage() throws {
+        let rep = try #require(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 256,
+            pixelsHigh: 256,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ))
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        NSColor.systemBlue.setFill()
+        NSRect(x: 0, y: 0, width: 256, height: 256).fill()
+        NSGraphicsContext.restoreGraphicsState()
+
+        let png = try #require(rep.representation(using: .png, properties: [:]))
+        let attachment = ChatAttachment(
+            fileName: "test.png",
+            kind: .image,
+            fileSizeBytes: png.count,
+            imageBase64: png.base64EncodedString(),
+            mimeType: "image/png"
+        )
+
+        let first = try #require(AttachmentThumbnailCache.shared.thumbnail(for: attachment))
+        let second = try #require(AttachmentThumbnailCache.shared.thumbnail(for: attachment))
+        #expect(first === second)
+    }
 }

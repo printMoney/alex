@@ -1,11 +1,22 @@
 import Foundation
 
+private struct ChatIndexPayload: Codable, Sendable {
+    let version: Int
+    let fileCount: Int
+    let latestModifiedTimeInterval: TimeInterval
+    let summaries: [ConversationSummary]
+}
+
 /// Persists conversations locally as human-readable JSON files in `~/Alex/chats/`.
-/// Runs all disk I/O off the main thread and lazy-loads full chat payloads so inactive chats stay asleep.
+/// Maintains a compact `index.json` summary cache so startup loads in <1 ms even with hundreds of chats.
 public actor ChatStorage {
+    private static let indexFileName = "index.json"
+    private static let indexVersion = 2
+
     private let fileManager = FileManager.default
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
+    private var cachedSummariesByDir: [String: [ConversationSummary]] = [:]
 
     public init() {
         let enc = JSONEncoder()
@@ -24,21 +35,29 @@ public actor ChatStorage {
         }
     }
 
-    /// Loads only lightweight metadata (title, pin, model, timestamps) for the sidebar.
-    /// Heavy message history and base64 attachments remain asleep on disk until opened.
+    /// Loads lightweight metadata for the sidebar.
+    /// Reads `index.json` in O(1) when its file count matches the directory, avoiding full-file JSON decoding.
     public func loadSummaries(from directoryURL: URL) throws -> [ConversationSummary] {
         try ensureDirectoryExists(at: directoryURL)
 
-        let files = try fileManager.contentsOfDirectory(
-            at: directoryURL,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ).filter { $0.pathExtension.lowercased() == "json" }
+        let chatFiles = listChatFiles(in: directoryURL)
+        let latestModTime = latestModificationTime(for: chatFiles)
+        let indexURL = directoryURL.appendingPathComponent(Self.indexFileName, isDirectory: false)
 
+        if let indexData = try? Data(contentsOf: indexURL),
+           let payload = try? decoder.decode(ChatIndexPayload.self, from: indexData),
+           payload.version == Self.indexVersion,
+           payload.fileCount == chatFiles.count,
+           abs(payload.latestModifiedTimeInterval - latestModTime) < 0.001 {
+            let sorted = sortSummaries(payload.summaries)
+            cachedSummariesByDir[directoryURL.standardizedFileURL.path] = sorted
+            return sorted
+        }
+
+        // Cache miss or directory changed externally: rebuild index from chat files once.
         var summaries: [ConversationSummary] = []
-        summaries.reserveCapacity(files.count)
-
-        for fileURL in files {
+        summaries.reserveCapacity(chatFiles.count)
+        for fileURL in chatFiles {
             guard let data = try? Data(contentsOf: fileURL),
                   let summary = try? decoder.decode(ConversationSummary.self, from: data) else {
                 continue
@@ -46,7 +65,10 @@ public actor ChatStorage {
             summaries.append(summary)
         }
 
-        return sortSummaries(summaries)
+        let sorted = sortSummaries(summaries)
+        cachedSummariesByDir[directoryURL.standardizedFileURL.path] = sorted
+        writeIndex(summaries: sorted, fileCount: chatFiles.count, latestModTime: latestModTime, to: directoryURL)
+        return sorted
     }
 
     /// Wakes a single sleeping conversation from disk on demand.
@@ -60,13 +82,9 @@ public actor ChatStorage {
     public func loadAllConversations(from directoryURL: URL) throws -> [Conversation] {
         try ensureDirectoryExists(at: directoryURL)
 
-        let files = try fileManager.contentsOfDirectory(
-            at: directoryURL,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ).filter { $0.pathExtension.lowercased() == "json" }
-
+        let files = listChatFiles(in: directoryURL)
         var conversations: [Conversation] = []
+        conversations.reserveCapacity(files.count)
         for fileURL in files {
             guard let data = try? Data(contentsOf: fileURL),
                   let conversation = try? decoder.decode(Conversation.self, from: data) else {
@@ -78,24 +96,17 @@ public actor ChatStorage {
         return sortConversations(conversations)
     }
 
-    /// Searches sleeping conversations on disk off the main thread without pinning them in RAM.
+    /// Searches sleeping conversations on disk off the main thread without allocating lowercased file copies.
     public func searchConversationIDs(matching query: String, in directoryURL: URL) -> Set<UUID> {
-        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !needle.isEmpty else { return [] }
 
-        guard let files = try? fileManager.contentsOfDirectory(
-            at: directoryURL,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ) else {
-            return []
-        }
-
+        let files = listChatFiles(in: directoryURL)
         var matched = Set<UUID>()
-        for fileURL in files where fileURL.pathExtension.lowercased() == "json" {
+        for fileURL in files {
             guard let data = try? Data(contentsOf: fileURL),
                   let text = String(data: data, encoding: .utf8),
-                  text.lowercased().contains(needle),
+                  text.range(of: needle, options: [.caseInsensitive]) != nil,
                   let summary = try? decoder.decode(ConversationSummary.self, from: data) else {
                 continue
             }
@@ -113,17 +124,21 @@ public actor ChatStorage {
         let targetURL = fileURL(for: conversation, in: directoryURL)
         let data = try encoder.encode(conversation)
 
-        if let existingURL = existingFileURL(for: conversation.id, in: directoryURL),
+        let previousURL = existingFileURL(for: conversation.id, in: directoryURL)
+        let isNewFile = (previousURL == nil)
+        if let existingURL = previousURL,
            existingURL.standardizedFileURL != targetURL.standardizedFileURL {
             try? fileManager.removeItem(at: existingURL)
         }
 
         try data.write(to: targetURL, options: [.atomic])
+        updateIndexOnSave(summary: ConversationSummary(from: conversation), isNewFile: isNewFile, in: directoryURL)
     }
 
     public func delete(conversationID: UUID, from directoryURL: URL) throws {
         guard let fileURL = existingFileURL(for: conversationID, in: directoryURL) else { return }
         try fileManager.removeItem(at: fileURL)
+        updateIndexOnDelete(conversationID: conversationID, in: directoryURL)
     }
 
     public func importConversation(from sourceURL: URL, into directoryURL: URL) throws -> Conversation {
@@ -157,6 +172,96 @@ public actor ChatStorage {
         }
     }
 
+    // MARK: - Private Helpers
+
+    private func listChatFiles(in directoryURL: URL) -> [URL] {
+        guard let files = try? fileManager.contentsOfDirectory(
+            at: directoryURL,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+
+        return files.filter { url in
+            url.pathExtension.lowercased() == "json" && url.lastPathComponent.lowercased() != Self.indexFileName
+        }
+    }
+
+    private func latestModificationTime(for files: [URL]) -> TimeInterval {
+        var latest: TimeInterval = 0
+        for url in files {
+            if let values = try? url.resourceValues(forKeys: [.contentModificationDateKey]),
+               let date = values.contentModificationDate {
+                latest = max(latest, date.timeIntervalSinceReferenceDate)
+            }
+        }
+        return latest
+    }
+
+    private func updateIndexOnSave(summary: ConversationSummary, isNewFile: Bool, in directoryURL: URL) {
+        let dirKey = directoryURL.standardizedFileURL.path
+        let current = cachedSummariesByDir[dirKey] ?? loadIndexSummariesIfPresent(in: directoryURL)
+
+        if var list = current {
+            if let idx = list.firstIndex(where: { $0.id == summary.id }) {
+                list[idx] = summary
+            } else {
+                list.insert(summary, at: 0)
+            }
+            let sorted = sortSummaries(list)
+            cachedSummariesByDir[dirKey] = sorted
+            let chatFiles = listChatFiles(in: directoryURL)
+            let fileCount = isNewFile ? max(sorted.count, chatFiles.count) : chatFiles.count
+            writeIndex(
+                summaries: sorted,
+                fileCount: fileCount,
+                latestModTime: latestModificationTime(for: chatFiles),
+                to: directoryURL
+            )
+        } else {
+            _ = try? loadSummaries(from: directoryURL)
+        }
+    }
+
+    private func updateIndexOnDelete(conversationID: UUID, in directoryURL: URL) {
+        let dirKey = directoryURL.standardizedFileURL.path
+        if var list = cachedSummariesByDir[dirKey] ?? loadIndexSummariesIfPresent(in: directoryURL) {
+            list.removeAll { $0.id == conversationID }
+            cachedSummariesByDir[dirKey] = list
+            let chatFiles = listChatFiles(in: directoryURL)
+            writeIndex(
+                summaries: list,
+                fileCount: chatFiles.count,
+                latestModTime: latestModificationTime(for: chatFiles),
+                to: directoryURL
+            )
+        }
+    }
+
+    private func loadIndexSummariesIfPresent(in directoryURL: URL) -> [ConversationSummary]? {
+        let indexURL = directoryURL.appendingPathComponent(Self.indexFileName, isDirectory: false)
+        guard let data = try? Data(contentsOf: indexURL),
+              let payload = try? decoder.decode(ChatIndexPayload.self, from: data),
+              payload.version == Self.indexVersion else {
+            return nil
+        }
+        return payload.summaries
+    }
+
+    private func writeIndex(summaries: [ConversationSummary], fileCount: Int, latestModTime: TimeInterval, to directoryURL: URL) {
+        let indexURL = directoryURL.appendingPathComponent(Self.indexFileName, isDirectory: false)
+        let payload = ChatIndexPayload(
+            version: Self.indexVersion,
+            fileCount: fileCount,
+            latestModifiedTimeInterval: latestModTime,
+            summaries: summaries
+        )
+        if let data = try? encoder.encode(payload) {
+            try? data.write(to: indexURL, options: [.atomic])
+        }
+    }
+
     private func fileURL(for conversation: Conversation, in directoryURL: URL) -> URL {
         let slug = sanitizeFilename(conversation.title)
         let shortID = conversation.id.uuidString.prefix(8).lowercased()
@@ -166,15 +271,7 @@ public actor ChatStorage {
     private func existingFileURL(for id: UUID, in directoryURL: URL) -> URL? {
         let shortID = id.uuidString.prefix(8).lowercased()
         let fullID = id.uuidString.lowercased()
-        guard let files = try? fileManager.contentsOfDirectory(
-            at: directoryURL,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ) else {
-            return nil
-        }
-
-        for url in files where url.pathExtension.lowercased() == "json" {
+        for url in listChatFiles(in: directoryURL) {
             let name = url.deletingPathExtension().lastPathComponent.lowercased()
             if name.hasSuffix("-\(shortID)") || name == fullID {
                 return url

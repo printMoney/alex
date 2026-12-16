@@ -65,7 +65,7 @@ Update with `brew upgrade --cask alex`. Uninstall with `brew uninstall --cask al
 
 ### Manual download
 
-1. Download `Alex-1.0.0-arm64.zip` from the [Releases page](https://github.com/printMoney/alex/releases).
+1. Download `Alex-1.0.1-arm64.zip` from the [Releases page](https://github.com/printMoney/alex/releases).
 2. Double-click the zip file and drag **Alex** into your **Applications** folder.
 
 ### Let macOS open it
